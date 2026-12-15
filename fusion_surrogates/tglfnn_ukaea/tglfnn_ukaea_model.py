@@ -205,12 +205,13 @@ class TGLFNNukaeaModel:
     ).astype(jnp.float32)
 
     # Vmap over the ensemble axis of this output's parameters, giving
-    # predictions of shape (n_ensemble, ..., 2).
-    member_predictions = jax.vmap(
-        lambda p: self._network.apply(
-            {"params": p}, normalized_inputs, deterministic=True
-        )
-    )(params)
+    # Use full float32 matmul precision to avoid reduced precision inference.
+    with jax.default_matmul_precision("highest"):
+      member_predictions = jax.vmap(
+          lambda p: self._network.apply(
+              {"params": p}, normalized_inputs, deterministic=True
+          )
+      )(params)
     assert isinstance(member_predictions, jax.Array)
 
     # Combine the ensemble members
