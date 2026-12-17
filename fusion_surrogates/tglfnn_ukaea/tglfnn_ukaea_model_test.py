@@ -111,6 +111,19 @@ class TGLFNNukaeaModelTest(parameterized.TestCase):
       )
       self.assertTrue(np.all(result[..., 1] >= 0.0))
 
+  def test_network_matmuls_use_highest_precision(self):
+    model = tglfnn_ukaea_model.TGLFNNukaeaModel(machine="multimachine")
+    jaxpr = jax.make_jaxpr(model.predict)(jnp.ones((4, 13)))
+    dot_eqns = [
+        eqn for eqn in jaxpr.eqns if eqn.primitive.name == "dot_general"
+    ]
+    self.assertNotEmpty(dot_eqns)
+    for eqn in dot_eqns:
+      self.assertEqual(
+          eqn.params["precision"],
+          (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST),
+      )
+
   @parameterized.parameters("multimachine", "step")
   def test_matches_onnx(self, machine):
     """The model reproduces the original ONNX models."""
