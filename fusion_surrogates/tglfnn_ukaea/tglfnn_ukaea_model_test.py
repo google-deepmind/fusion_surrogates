@@ -24,7 +24,6 @@ import jax.numpy as jnp
 import numpy as np
 import tglfnn_ukaea as tglfnn_ukaea_lib
 
-
 jax.config.update("jax_enable_x64", True)
 
 
@@ -137,6 +136,151 @@ class TGLFNNukaeaModelTest(parameterized.TestCase):
           rtol=1e-2,
           atol=1e-6 * output_std**2,
       )
+
+  def test_eval_with_pointwise_jvp_exact_float64(self):
+    """Verifies _eval_with_pointwise_jvp is exact to float64 precision."""
+    # pylint: disable=protected-access
+    rng = np.random.default_rng(0)
+    inputs = jnp.asarray(rng.normal(0.0, 1.0, (3, 4)), dtype=jnp.float64)
+
+    def _pointwise_fn(x):
+      mean = jnp.sum(jnp.sin(x) * x**2, axis=-1)
+      var = jnp.sum(jnp.cos(x) ** 2 + 0.1 * x, axis=-1)
+      return jnp.stack([mean, var], axis=-1)
+
+    def _wrapped(x):
+      return tglfnn_ukaea_model._eval_with_pointwise_jvp(_pointwise_fn, x)
+
+    jac_raw = jax.jacfwd(_pointwise_fn)(inputs)
+    np.testing.assert_allclose(
+        jax.jacfwd(_wrapped)(inputs), jac_raw, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        jax.jacfwd(jax.jit(_wrapped))(inputs), jac_raw, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        jax.jacrev(_wrapped)(inputs), jac_raw, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        jax.vmap(jax.jacfwd(_wrapped))(inputs),
+        jax.vmap(jax.jacfwd(_pointwise_fn))(inputs),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+  def test_predict_custom_jvp_parity_multimachine(self):
+    """Verifies pointwise custom_jvp matches raw AD on multimachine 3.2.1."""
+    # pylint: disable=protected-access
+    model = tglfnn_ukaea_model.TGLFNNukaeaModel(machine="multimachine")
+    reference = tglfnn_ukaea_lib.load_reference("multimachine", model.version)
+    inputs = jnp.asarray(reference["inputs"][:2], dtype=jnp.float64)
+
+    def _raw_predict(x):
+      return {
+          label: model._predict_single_output(x, i)
+          for i, label in enumerate(model.output_labels)
+      }
+
+    jac_fwd = jax.jacfwd(model.predict)(inputs)
+    jac_fwd_jit = jax.jacfwd(jax.jit(model.predict))(inputs)
+    jac_rev = jax.jacrev(model.predict)(inputs)
+    jac_raw = jax.jacfwd(_raw_predict)(inputs)
+    jac_vmap = jax.vmap(jax.jacfwd(model.predict))(inputs)
+    jac_vmap_raw = jax.vmap(jax.jacfwd(_raw_predict))(inputs)
+
+    for label in model.output_labels:
+      self.assertTrue(bool(jnp.all(jnp.isfinite(jac_fwd[label]))))
+      np.testing.assert_allclose(
+          jac_fwd[label], jac_raw[label], rtol=1e-4, atol=1e-6
+      )
+      np.testing.assert_allclose(
+          jac_fwd_jit[label], jac_raw[label], rtol=1e-4, atol=1e-6
+      )
+      np.testing.assert_allclose(
+          jac_rev[label], jac_raw[label], rtol=1e-4, atol=1e-6
+      )
+      np.testing.assert_allclose(
+          jac_vmap[label], jac_vmap_raw[label], rtol=1e-4, atol=1e-6
+      )
+
+  @parameterized.product(
+      input_shape=((2,), (3, 2)),
+      input_dtype=(jnp.float32, jnp.float64),
+  )
+  def test_predict_custom_jvp_parity_synthetic_mlp(
+      self, input_shape, input_dtype
+  ):
+    """Verifies pointwise custom_jvp matches raw AD on a synthetic MLP."""
+    # pylint: disable=protected-access
+    rng = np.random.default_rng(0)
+    model_dict = {
+        "version": np.array("3.2.1"),
+        "input_labels": np.array(["input_a", "input_b"]),
+        "output_labels": np.array(["flux_a", "flux_b"]),
+        "input_mean": np.array([[0.1, -0.2], [0.3, 0.4]]),
+        "input_std": np.array([[1.5, 0.8], [0.9, 1.2]]),
+        "output_mean": np.array([-2.0, 1.5]),
+        "output_std": np.array([3.0, 2.0]),
+        "variance_epsilon": np.full(2, 1e-6, dtype=np.float32),
+        "num_estimators": np.array([2, 2]),
+        "num_layers": np.array([2, 2]),
+        "hidden_size": np.array([4, 4]),
+        "activation": np.array("tanh"),
+    }
+    for label in ("flux_a", "flux_b"):
+      model_dict[f"{label}/layer_0/weight"] = rng.normal(
+          0.0, 0.5, (2, 4, 2)
+      ).astype(np.float32)
+      model_dict[f"{label}/layer_0/bias"] = rng.normal(0.0, 0.2, (2, 4)).astype(
+          np.float32
+      )
+      model_dict[f"{label}/layer_1/weight"] = rng.normal(
+          0.0, 0.5, (2, 2, 4)
+      ).astype(np.float32)
+      model_dict[f"{label}/layer_1/bias"] = rng.normal(0.0, 0.2, (2, 2)).astype(
+          np.float32
+      )
+
+    with mock.patch.object(
+        tglfnn_ukaea_model.tglfnn_ukaea_lib,
+        "load",
+        autospec=True,
+        return_value=model_dict,
+    ):
+      model = tglfnn_ukaea_model.TGLFNNukaeaModel()
+
+    inputs = jnp.asarray(rng.normal(0.0, 1.0, input_shape), dtype=input_dtype)
+
+    def _raw_predict(x):
+      return {
+          label: model._predict_single_output(x, i)
+          for i, label in enumerate(model.output_labels)
+      }
+
+    jac_fwd = jax.jacfwd(model.predict)(inputs)
+    jac_fwd_jit = jax.jacfwd(jax.jit(model.predict))(inputs)
+    jac_rev = jax.jacrev(model.predict)(inputs)
+    jac_raw = jax.jacfwd(_raw_predict)(inputs)
+
+    for label in model.output_labels:
+      self.assertTrue(bool(jnp.all(jnp.isfinite(jac_fwd[label]))))
+      np.testing.assert_allclose(
+          jac_fwd[label], jac_raw[label], rtol=1e-5, atol=1e-6
+      )
+      np.testing.assert_allclose(
+          jac_fwd_jit[label], jac_raw[label], rtol=1e-5, atol=1e-6
+      )
+      np.testing.assert_allclose(
+          jac_rev[label], jac_raw[label], rtol=1e-5, atol=1e-6
+      )
+
+    if inputs.ndim == 2:
+      jac_vmap = jax.vmap(jax.jacfwd(model.predict))(inputs)
+      jac_vmap_raw = jax.vmap(jax.jacfwd(_raw_predict))(inputs)
+      for label in model.output_labels:
+        np.testing.assert_allclose(
+            jac_vmap[label], jac_vmap_raw[label], rtol=1e-5, atol=1e-6
+        )
 
 
 if __name__ == "__main__":

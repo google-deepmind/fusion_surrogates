@@ -28,7 +28,8 @@
 
 """JAX implementation of UKAEA's TGLFNN model."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+import functools
 from typing import Any, Literal
 
 from fusion_surrogates.common import networks
@@ -37,6 +38,61 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import tglfnn_ukaea as tglfnn_ukaea_lib
+
+
+def _eval_with_pointwise_jvp(
+    pointwise_fn: Callable[[jax.Array], jax.Array],
+    inputs: jax.Array,
+) -> jax.Array:
+  """Evaluates a pointwise `[mean, variance]` flux with an exact `custom_jvp`.
+
+  Each flux is independent across leading batch dimensions, so computing the
+  local `(2, n_inputs)` Jacobian once on the unbatched primal via reverse-mode
+  AD avoids propagating `O(n_state)` tangent columns through the network
+  during dense `jax.jacfwd` (e.g. TORAX Newton-Raphson). This rule is tuned
+  for dense `jacfwd`; a single-tangent `jvp` runs 1 forward and 2 backward
+  passes per point.
+
+  Args:
+    pointwise_fn: Function mapping `(..., n_inputs)` to `(..., 2)`
+      independently per leading batch element, without closing over traced
+      JAX values.
+    inputs: Input array of shape `(..., n_inputs)`.
+
+  Returns:
+    Array of shape `(..., 2)` matching `pointwise_fn(inputs)`.
+  """
+
+  @jax.custom_jvp
+  def _eval(x: jax.Array) -> jax.Array:
+    return pointwise_fn(x)
+
+  @_eval.defjvp
+  def _eval_jvp(
+      primals: tuple[jax.Array, ...], tangents: tuple[jax.Array, ...]
+  ) -> tuple[jax.Array, jax.Array]:
+    (x,) = primals
+    (dx,) = tangents
+    x_2d = x.reshape(-1, x.shape[-1])
+
+    def _point_val_and_grads(
+        x_pt: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+      y_pt, vjp_fn = jax.vjp(pointwise_fn, x_pt)
+      # Keep separate mean/variance VJP pulls so XLA can dead-code-eliminate
+      # the variance backward pass when only flux means are differentiated
+      # (e.g. in TORAX).
+      dmu_dx = vjp_fn(jnp.array([1.0, 0.0], dtype=y_pt.dtype))[0]
+      dvar_dx = vjp_fn(jnp.array([0.0, 1.0], dtype=y_pt.dtype))[0]
+      return y_pt, dmu_dx, dvar_dx
+
+    y_2d, dmu_2d, dvar_2d = jax.vmap(_point_val_and_grads)(x_2d)
+    y = y_2d.reshape(x.shape[:-1] + (2,))
+    dmu = jnp.sum(dmu_2d.reshape(x.shape) * dx, axis=-1)
+    dvar = jnp.sum(dvar_2d.reshape(x.shape) * dx, axis=-1)
+    return y, jnp.stack([dmu, dvar], axis=-1).astype(y.dtype)
+
+  return _eval(inputs)
 
 
 class TGLFNNukaeaModel:
@@ -170,38 +226,30 @@ class TGLFNNukaeaModel:
       array of shape `(..., 2)` containing `[mean, variance]` along the
       trailing axis.
     """
-    # Vmap over the output axis of the stacked parameters and per-output
-    # statistics, giving predictions of shape (n_outputs, ..., 2).
-    predictions = jax.vmap(
-        self._predict_single_output,
-        in_axes=(None, 0, 0, 0, 0, 0, 0),
-    )(
-        inputs,
-        self._params,
-        self._variance_epsilon,
-        self._input_means,
-        self._input_stds,
-        self._output_means,
-        self._output_stds,
-    )
-
-    return {label: predictions[i] for i, label in enumerate(self.output_labels)}
+    # Use a pointwise custom_jvp per flux so dense jacfwd avoids O(n_state)
+    # tangent propagation through the network.
+    return {
+        label: _eval_with_pointwise_jvp(
+            functools.partial(self._predict_single_output, flux_idx=i),
+            inputs,
+        )
+        for i, label in enumerate(self.output_labels)
+    }
 
   def _predict_single_output(
       self,
       inputs: jax.Array,
-      params: Mapping[str, Mapping[str, jax.Array]],
-      variance_epsilon: jax.Array,
-      input_mean: jax.Array,
-      input_std: jax.Array,
-      output_mean: jax.Array,
-      output_std: jax.Array,
+      flux_idx: int,
   ) -> jax.Array:
     """Predicts unnormalised [mean, variance] for a single output flux."""
+    params = jax.tree_util.tree_map(lambda a: a[flux_idx], self._params)
+
     # Like the ONNX models, input and output normalisations run in float64
     # around the float32 network.
     normalized_inputs = transforms.normalize(
-        inputs, mean=input_mean, stddev=input_std
+        inputs,
+        mean=self._input_means[flux_idx],
+        stddev=self._input_stds[flux_idx],
     ).astype(jnp.float32)
 
     # Vmap over the ensemble axis of this output's parameters, giving
@@ -217,10 +265,15 @@ class TGLFNNukaeaModel:
     member_means = member_predictions[..., 0]
     mean = jnp.mean(member_means, axis=0)
     # Aleatoric uncertainty = mean of the predicted variances (plus epsilon)
-    aleatoric = jnp.mean(member_predictions[..., 1], axis=0) + variance_epsilon
+    aleatoric = (
+        jnp.mean(member_predictions[..., 1], axis=0)
+        + self._variance_epsilon[flux_idx]
+    )
     # Epistemic uncertainty = variance of the predicted means
     epistemic = jnp.mean(jnp.square(member_means - mean), axis=0)
 
+    output_mean = self._output_means[flux_idx]
+    output_std = self._output_stds[flux_idx]
     mean = transforms.unnormalize(mean, mean=output_mean, stddev=output_std)
     variance = transforms.unnormalize(
         aleatoric + epistemic,
