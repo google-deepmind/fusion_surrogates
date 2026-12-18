@@ -16,6 +16,7 @@
 
 from collections.abc import Callable, Mapping
 import enum
+import functools
 from typing import Final
 
 import flax.linen as nn
@@ -23,12 +24,13 @@ import immutabledict
 import jax
 import jax.numpy as jnp
 
-
 _ACTIVATION_FNS: Final[Mapping[str, Callable[[jax.Array], jax.Array]]] = (
     immutabledict.immutabledict({
         'relu': nn.relu,
         'tanh': nn.tanh,
         'sigmoid': nn.sigmoid,
+        'mish': jax.nn.mish,
+        'gelu': functools.partial(jax.nn.gelu, approximate=False),
     })
 )
 
@@ -277,6 +279,41 @@ class CGMNets(nn.Module):
         )(x)
     )
     return jnp.concatenate(outputs, axis=-1)
+
+
+class GaussianResNet(nn.Module):
+  """Pre-LayerNorm residual MLP outputting a Gaussian mean and variance."""
+
+  num_blocks: int
+  hidden_size: int
+  mean_head_hidden_size: int
+  var_head_hidden_size: int
+  activation: str
+  layer_norm_epsilon: float = 1e-5
+
+  @nn.compact
+  def __call__(self, x: jax.Array) -> jax.Array:
+    act = _ACTIVATION_FNS[self.activation]
+    h = act(nn.Dense(self.hidden_size, name='inp')(x))
+    for b in range(self.num_blocks):
+      u = nn.LayerNorm(
+          epsilon=self.layer_norm_epsilon,
+          use_fast_variance=False,
+          name=f'block_{b}_norm',
+      )(h)
+      u = act(nn.Dense(self.hidden_size, name=f'block_{b}_linear1')(u))
+      u = nn.Dense(self.hidden_size, name=f'block_{b}_linear2')(u)
+      h = h + u
+    z = nn.LayerNorm(
+        epsilon=self.layer_norm_epsilon,
+        use_fast_variance=False,
+        name='norm',
+    )(h)
+    mh = act(nn.Dense(self.mean_head_hidden_size, name='mean_head_0')(z))
+    mean = nn.Dense(1, name='mean_head_2')(mh)[..., 0]
+    vh = act(nn.Dense(self.var_head_hidden_size, name='var_head_0')(z))
+    var = nn.softplus(nn.Dense(1, name='var_head_2')(vh)[..., 0])
+    return jnp.stack([mean, var], axis=-1)
 
 
 class NetworkType(enum.Enum):
