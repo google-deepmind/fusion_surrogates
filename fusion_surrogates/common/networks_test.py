@@ -126,6 +126,21 @@ class NetworksTest(absltest.TestCase):
     )
     self._test_network_io(network, num_inputs, num_targets)
 
+  def test_gaussian_resnet(self):
+    """Checks GaussianResNet I/O shapes for mish and gelu activations."""
+    num_inputs = 16
+    num_targets = 2
+    for activation in ('mish', 'gelu'):
+      with self.subTest(activation=activation):
+        network = networks.GaussianResNet(
+            num_blocks=2,
+            hidden_size=8,
+            mean_head_hidden_size=4,
+            var_head_hidden_size=4,
+            activation=activation,
+        )
+        self._test_network_io(network, num_inputs, num_targets)
+
 
 if __name__ == '__main__':
   absltest.main()
