@@ -138,6 +138,40 @@ class TGLFNNukaeaModelTest(parameterized.TestCase):
           atol=1e-6 * output_std**2,
       )
 
+  @parameterized.named_parameters(
+      dict(testcase_name="predict", transform=lambda fn: fn),
+      dict(testcase_name="jacfwd", transform=jax.jacfwd),
+      dict(testcase_name="jacrev", transform=jax.jacrev),
+  )
+  def test_float32_matmuls_use_highest_precision(self, transform):
+    model = tglfnn_ukaea_model.TGLFNNukaeaModel(machine="multimachine")
+    inputs = jnp.ones((len(model.input_labels),), dtype=jnp.float64)
+    closed_jaxpr = jax.make_jaxpr(transform(model.predict))(inputs)
+    closed_jaxpr_type = type(closed_jaxpr)
+    jaxpr_type = type(closed_jaxpr.jaxpr)
+
+    dot_eqns = []
+    stack = [closed_jaxpr.jaxpr]
+    while stack:
+      jaxpr = stack.pop()
+      for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "dot_general":
+          dot_eqns.append(eqn)
+        for param in eqn.params.values():
+          if isinstance(param, closed_jaxpr_type):
+            stack.append(param.jaxpr)
+          elif isinstance(param, jaxpr_type):
+            stack.append(param)
+
+    self.assertNotEmpty(dot_eqns)
+    for eqn in dot_eqns:
+      self.assertEqual(
+          eqn.params["precision"],
+          (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST),
+      )
+      for outvar in eqn.outvars:
+        self.assertEqual(outvar.aval.dtype, jnp.float32)
+
 
 if __name__ == "__main__":
   absltest.main()

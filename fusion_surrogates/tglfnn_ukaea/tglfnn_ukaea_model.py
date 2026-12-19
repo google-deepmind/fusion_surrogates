@@ -206,11 +206,14 @@ class TGLFNNukaeaModel:
 
     # Vmap over the ensemble axis of this output's parameters, giving
     # predictions of shape (n_ensemble, ..., 2).
-    member_predictions = jax.vmap(
-        lambda p: self._network.apply(
-            {"params": p}, normalized_inputs, deterministic=True
-        )
-    )(params)
+    # Force full float32 matmul precision so GPUs do not fall back to 10-bit
+    # TF32, which breaks CPU/GPU parity and stalls Newton-Raphson solves.
+    with jax.default_matmul_precision("highest"):
+      member_predictions = jax.vmap(
+          lambda p: self._network.apply(
+              {"params": p}, normalized_inputs, deterministic=True
+          )
+      )(params)
     assert isinstance(member_predictions, jax.Array)
 
     # Combine the ensemble members
