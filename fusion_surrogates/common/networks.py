@@ -63,6 +63,7 @@ class GaussianMLP(nn.Module):
       self,
       x,
       deterministic: bool = False,
+      return_variance: bool = True,
   ):
     for _ in range(self.num_hiddens - 1):
       x = nn.Dense(self.hidden_size)(x)
@@ -70,6 +71,8 @@ class GaussianMLP(nn.Module):
       x = _ACTIVATION_FNS[self.activation](x)
     mean_and_var = nn.Dense(2)(x)
     mean = mean_and_var[..., 0]
+    if not return_variance:
+      return mean
     var = mean_and_var[..., 1]
     var = nn.softplus(var)
 

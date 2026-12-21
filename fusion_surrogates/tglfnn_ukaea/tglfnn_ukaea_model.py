@@ -158,22 +158,42 @@ class TGLFNNukaeaModel:
     """Number of ensemble members per output."""
     return self._n_ensemble
 
-  def predict(self, inputs: jax.Array) -> Mapping[str, jax.Array]:
-    """Predicts the unnormalised mean and variance of each output flux.
+  def predict(
+      self,
+      inputs: jax.Array,
+      return_variance: bool = True,
+  ) -> Mapping[str, jax.Array]:
+    """Predicts the unnormalised mean (and optionally variance) of each flux.
 
     Args:
       inputs: Unnormalised input features of shape `(..., n_inputs)`, ordered
         as `self.input_labels`, where `n_inputs == len(self.input_labels)`.
+      return_variance: Static flag controlling whether predictive variance is
+        computed and returned. When `False`, skips variance computation and
+        returns only the mean with shape `(...,)`.
 
     Returns:
       A mapping from each flux label in `self.output_labels` to a `float64`
       array of shape `(..., 2)` containing `[mean, variance]` along the
-      trailing axis.
+      trailing axis when `return_variance=True`, or shape `(...,)` containing
+      the mean when `return_variance=False`.
     """
     # Vmap over the output axis of the stacked parameters and per-output
-    # statistics, giving predictions of shape (n_outputs, ..., 2).
+    # statistics, giving predictions of shape (n_outputs, ..., 2) or
+    # (n_outputs, ...).
     predictions = jax.vmap(
-        self._predict_single_output,
+        lambda inp, params, eps, in_mean, in_std, out_mean, out_std: (
+            self._predict_single_output(
+                inp,
+                params,
+                eps,
+                in_mean,
+                in_std,
+                out_mean,
+                out_std,
+                return_variance=return_variance,
+            )
+        ),
         in_axes=(None, 0, 0, 0, 0, 0, 0),
     )(
         inputs,
@@ -196,8 +216,10 @@ class TGLFNNukaeaModel:
       input_std: jax.Array,
       output_mean: jax.Array,
       output_std: jax.Array,
+      *,
+      return_variance: bool = True,
   ) -> jax.Array:
-    """Predicts unnormalised [mean, variance] for a single output flux."""
+    """Predicts unnormalised mean (and optionally variance) for one flux."""
     # Like the ONNX models, input and output normalisations run in float64
     # around the float32 network.
     normalized_inputs = transforms.normalize(
@@ -205,16 +227,23 @@ class TGLFNNukaeaModel:
     ).astype(jnp.float32)
 
     # Vmap over the ensemble axis of this output's parameters, giving
-    # predictions of shape (n_ensemble, ..., 2).
+    # predictions of shape (n_ensemble, ..., 2) or (n_ensemble, ...).
     # Force full float32 matmul precision so GPUs do not fall back to 10-bit
     # TF32, which breaks CPU/GPU parity and stalls Newton-Raphson solves.
     with jax.default_matmul_precision("highest"):
       member_predictions = jax.vmap(
           lambda p: self._network.apply(
-              {"params": p}, normalized_inputs, deterministic=True
+              {"params": p},
+              normalized_inputs,
+              deterministic=True,
+              return_variance=return_variance,
           )
       )(params)
     assert isinstance(member_predictions, jax.Array)
+
+    if not return_variance:
+      mean = jnp.mean(member_predictions, axis=0)
+      return transforms.unnormalize(mean, mean=output_mean, stddev=output_std)
 
     # Combine the ensemble members
     member_means = member_predictions[..., 0]
