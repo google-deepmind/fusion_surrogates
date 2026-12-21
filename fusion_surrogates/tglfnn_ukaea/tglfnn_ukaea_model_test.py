@@ -173,5 +173,50 @@ class TGLFNNukaeaModelTest(parameterized.TestCase):
         self.assertEqual(outvar.aval.dtype, jnp.float32)
 
 
+  @parameterized.parameters(False, True)
+  def test_predict_return_variance_false_matches_mean_and_jvp(self, use_jit):
+    model = tglfnn_ukaea_model.TGLFNNukaeaModel(machine="multimachine")
+    inputs = jnp.ones((5, len(model.input_labels)), dtype=jnp.float64)
+    tangents = jnp.ones_like(inputs)
+
+    def predict_mean_only(x):
+      return model.predict(x, return_variance=False)
+
+    def predict_with_var(x):
+      preds = model.predict(x, return_variance=True)
+      return {k: v[..., 0] for k, v in preds.items()}
+
+    fn_no_var = jax.jit(predict_mean_only) if use_jit else predict_mean_only
+    fn_with_var = jax.jit(predict_with_var) if use_jit else predict_with_var
+
+    y_no_var, dy_no_var = jax.jvp(fn_no_var, (inputs,), (tangents,))
+    y_with_var, dy_with_var = jax.jvp(fn_with_var, (inputs,), (tangents,))
+
+    for label in model.output_labels:
+      self.assertEqual(y_no_var[label].shape, (5,))
+      self.assertEqual(y_no_var[label].dtype, jnp.float64)
+      np.testing.assert_allclose(y_no_var[label], y_with_var[label])
+      np.testing.assert_allclose(dy_no_var[label], dy_with_var[label])
+
+  def test_predict_return_variance_false_drops_variance_ops_in_hlo(self):
+    model = tglfnn_ukaea_model.TGLFNNukaeaModel(machine="multimachine")
+    inputs = jnp.ones((5, len(model.input_labels)), dtype=jnp.float64)
+    tangents = jnp.ones_like(inputs)
+
+    def predict_mean_only(x):
+      return model.predict(x, return_variance=False)
+
+    primal_hlo = jax.jit(predict_mean_only).lower(inputs).compile().as_text()
+    jvp_hlo = (
+        jax.jit(lambda x, t: jax.jvp(predict_mean_only, (x,), (t,)))
+        .lower(inputs, tangents)
+        .compile()
+        .as_text()
+    )
+    for hlo in (primal_hlo, jvp_hlo):
+      self.assertNotIn("softplus", hlo)
+      self.assertNotIn("log-plus-one", hlo)
+
+
 if __name__ == "__main__":
   absltest.main()
